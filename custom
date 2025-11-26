@@ -1,0 +1,844 @@
+# visual_tool_final_full.py
+# All-in-One Visual Importer (final) — FIXED checkboxes + Selected panel + batch processing
+# - client-side export to ./visuais_custom_skullro/
+# - server-side file produced: item_db_generated.yml in yaml/
+# - Optional: write item_db directly to server (with backup) if you check the option
+# Requirements: Python 3.8+, PyYAML (pip install pyyaml), Pillow optional (pip install pillow)
+
+import os
+import shutil
+import yaml
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+from datetime import datetime
+
+# Pillow (optional) for better preview handling
+try:
+    from PIL import Image, ImageTk
+    PIL_AVAILABLE = True
+except Exception:
+    PIL_AVAILABLE = False
+
+# ---------------- CONFIG ----------------
+OUTPUT_FOLDER_NAME = "visuais_custom_skullro"
+DEFAULT_START_ITEM_ID = 35102
+DEFAULT_START_VIEW_ID = 2842
+
+SUBS = {
+    "collection": "collection",
+    "item": "item",
+    "sprite_base": os.path.join("sprite", "¾ÆÀÌÅÛ"),
+    "sprite_female": os.path.join("sprite", "¾Ç¼¼»ç¸®", "¿©"),
+    "sprite_male": os.path.join("sprite", "¾Ç¼¼»ç¸®", "³²"),
+}
+
+POSITIONS = {
+    "Top": "Costume_Head_Top",
+    "Mid": "Costume_Head_Mid",
+    "Low": "Costume_Head_Low",
+}
+
+# ----------------- Helpers -----------------
+def ensure_dir(path):
+    os.makedirs(path, exist_ok=True)
+
+def backup_if_exists(path):
+    if os.path.isfile(path):
+        bak = f"{path}.bak.{datetime.now().strftime('%Y%m%d%H%M%S')}"
+        shutil.copy2(path, bak)
+
+def list_collection_basenames(coll_dir):
+    if not os.path.isdir(coll_dir):
+        return []
+    names = []
+    for f in os.listdir(coll_dir):
+        name, ext = os.path.splitext(f)
+        if ext.lower() in (".bmp", ".png", ".jpg", ".jpeg", ".gif"):
+            names.append(name)
+    return sorted(names, key=str.lower)
+
+# Correct detection including gender prefixes ¿©_ and ³²_
+def check_visual_complete(base, pack_root):
+    flags = {
+        "collection": False,
+        "item": False,
+        "sprite_base_spr": False,
+        "sprite_base_act": False,
+        "sprite_female_spr": False,
+        "sprite_female_act": False,
+        "sprite_male_spr": False,
+        "sprite_male_act": False,
+    }
+    # collection and item (allow different extensions)
+    for ext in (".bmp", ".png", ".jpg", ".jpeg"):
+        if os.path.isfile(os.path.join(pack_root, SUBS["collection"], base + ext)):
+            flags["collection"] = True
+            break
+    for ext in (".bmp", ".png", ".jpg", ".jpeg"):
+        if os.path.isfile(os.path.join(pack_root, SUBS["item"], base + ext)):
+            flags["item"] = True
+            break
+    # base sprites (exact base.spr / base.act)
+    base_dir = os.path.join(pack_root, SUBS["sprite_base"])
+    if os.path.isdir(base_dir):
+        for fn in os.listdir(base_dir):
+            l = fn.lower()
+            if l == f"{base.lower()}.spr":
+                flags["sprite_base_spr"] = True
+            if l == f"{base.lower()}.act":
+                flags["sprite_base_act"] = True
+    # female with prefix ¿©_
+    female_dir = os.path.join(pack_root, SUBS["sprite_female"])
+    if os.path.isdir(female_dir):
+        for fn in os.listdir(female_dir):
+            l = fn.lower()
+            if l == f"¿©_{base.lower()}.spr":
+                flags["sprite_female_spr"] = True
+            if l == f"¿©_{base.lower()}.act":
+                flags["sprite_female_act"] = True
+    # male with prefix ³²_
+    male_dir = os.path.join(pack_root, SUBS["sprite_male"])
+    if os.path.isdir(male_dir):
+        for fn in os.listdir(male_dir):
+            l = fn.lower()
+            if l == f"³²_{base.lower()}.spr":
+                flags["sprite_male_spr"] = True
+            if l == f"³²_{base.lower()}.act":
+                flags["sprite_male_act"] = True
+    return flags
+
+# server helpers (read only)
+def server_paths(root):
+    root = root.rstrip("\\/")
+    return {
+        "itemdb": os.path.join(root, "rathena-master", "db", "re", "item_db_equip.yml"),
+        "infoaccess": os.path.join(root, "data", "luafiles514", "lua files", "data", "infoaccessoryid.lub"),
+    }
+
+def read_last_view_id(itemdb_path):
+    last = DEFAULT_START_VIEW_ID - 1
+    try:
+        if not os.path.isfile(itemdb_path):
+            return last
+        with open(itemdb_path, "r", encoding="utf-8", errors="ignore") as f:
+            data = yaml.safe_load(f) or []
+            if isinstance(data, list):
+                for ent in data:
+                    if isinstance(ent, dict):
+                        if 'View' in ent:
+                            try:
+                                v = int(ent['View'])
+                                if v > last: last = v
+                            except: pass
+                        elif 'Id' in ent:
+                            try:
+                                v = int(ent['Id'])
+                                if v > last: last = v
+                            except: pass
+    except Exception:
+        pass
+    return last
+
+def read_last_accessory_id(infoaccess_path):
+    last = DEFAULT_START_VIEW_ID - 1
+    try:
+        if not os.path.isfile(infoaccess_path):
+            return last
+        with open(infoaccess_path, "r", encoding="utf-8", errors="ignore") as f:
+            for ln in f:
+                ln = ln.strip()
+                if ln.startswith("ACCESSORY_") and "=" in ln:
+                    try:
+                        num = int(ln.split("=")[1].strip().rstrip(","))
+                        if num > last: last = num
+                    except:
+                        pass
+    except Exception:
+        pass
+    return last
+
+# ---------------- build outputs ----------------
+def build_item_db_yaml(entries):
+    # entries is list of dict in format expected for item_db (modern list)
+    return yaml.safe_dump(entries, allow_unicode=True, sort_keys=False)
+
+def build_iteminfo_lub(entries):
+    """
+    Builds iteminfo fragments in the legacy Lua-like format used by some clients.
+    This function includes the 'Tipo', 'Equipa em' (Topo/Meio/Baixo), 'Defesa',
+    'Peso', 'Nível necessário' and 'Classes' lines as requested.
+    """
+    pos_map = {
+        "Top": "Topo",
+        "Mid": "Meio",
+        "Low": "Baixo"
+    }
+
+    lines = []
+    for ent in entries:
+        item_id = ent.get('Id', 0)
+        name = ent.get('Name', str(ent.get('AegisName', '')))
+        resource = ent.get('AegisName', str(name)).strip()
+        defesa = ent.get('Defense', 0)
+        peso = ent.get('Weight', 0)
+        nivel_req = ent.get('EquipLevelMin', ent.get('RequiredLevel', 1))
+        classes = ent.get('Classes', 'Todas')
+        # position may be stored as string or derived from Locations
+        pos_display = "Nenhum"
+        if 'position' in ent and ent['position']:
+            if isinstance(ent['position'], (list, tuple)):
+                pos_display = " / ".join([pos_map.get(p, p) for p in ent['position']])
+            else:
+                pos_display = pos_map.get(ent['position'], ent['position'])
+        else:
+            locs = ent.get('Locations', {}) or {}
+            reverse_map = {v: k for k, v in POSITIONS.items()}
+            found = []
+            for loc_key, val in locs.items():
+                if val:
+                    friendly = reverse_map.get(loc_key)
+                    if friendly:
+                        found.append(pos_map.get(friendly, friendly))
+            if found:
+                pos_display = " / ".join(found)
+
+        lines.append(f"[{item_id}] = {{")
+        lines.append(f'    unidentifiedDisplayName = "{name}",')
+        lines.append(f'    unidentifiedResourceName = "{resource}",')
+        lines.append(f'    unidentifiedDescriptionName = {{')
+        lines.append(f'        "Item não identificado. Pode ser identificado com uma [Lupa]. ",')
+        lines.append(f'    }},')
+        lines.append(f'    identifiedDisplayName = "{name}",')
+        lines.append(f'    identifiedResourceName = "{resource}",')
+        lines.append(f'    identifiedDescriptionName = {{')
+        desc = [
+            "[Visual SkullRO].",
+            "--------------------------",
+            f"ID: {item_id}.",
+            "Visual SkullRO.",
+            "É um item único de colecionador, de raríssima obtenção, e pode não ser mais comercializado.",
+            "Possui alto valor agregado, simbolizando prestígio e conquista dentro da comunidade.",
+            "--------------------------",
+            "Tipo: ^777777Visual ^000000",
+            f"Equipa em: ^777777{pos_display}^000000",
+            f"Defesa: ^777777{defesa}^000000",
+            f"Peso: ^777777{peso}^000000",
+            f"Nível necessário: ^777777{nivel_req}^000000",
+            f"Classes: ^777777{classes}^000000"
+        ]
+        for d in desc:
+            safe = d.replace('"', '\\"')
+            lines.append(f'        "{safe}",')
+        lines.append(f'    }},')
+        lines.append(f'    slotCount = 0,')
+        lines.append(f'    ClassNum = 0')
+        lines.append(f'}},' + "\n")
+    return "\n".join(lines)
+
+def build_infoaccessory_lines(entries, start_accessory):
+    acc = start_accessory
+    lines = []
+    for ent in entries:
+        base = ent['AegisName']
+        lines.append(f"ACCESSORY_{base} = {acc},")
+        acc += 1
+    return lines
+
+def build_accname_lines(entries):
+    lines = []
+    for ent in entries:
+        base = ent['AegisName']
+        lines.append(f'[ACCESSORY_IDs.ACCESSORY_{base}] = "_{base}",')
+    return lines
+
+# ---------------- GUI ----------------
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Visual Importer — visuais_custom_skullro (FINAL) — fixed checkboxes & Selected")
+        self.geometry("1200x760")
+        self.pack_root = tk.StringVar()
+        self.server_root = tk.StringVar()
+        self.start_item_id = tk.IntVar(value=DEFAULT_START_ITEM_ID)
+        self.start_view_id = tk.IntVar(value=DEFAULT_START_VIEW_ID)
+        self.write_to_server = tk.BooleanVar(value=False)
+        # entries: base -> {var: BooleanVar, flags: dict, position: str, display: str, custom_name: str, row_widgets: {...}}
+        self.entries = {}
+        self.names = []  # ordered list of bases
+        self.selected_order = []  # ordered list of bases added to Selected
+        self.image_cache = None
+        self.current_preview_index = None
+        self._build_ui()
+
+    def _build_ui(self):
+        top = ttk.Frame(self)
+        top.pack(fill="x", padx=8, pady=6)
+        ttk.Label(top, text="Pack root (MIHAEL pack root)").grid(row=0, column=0, sticky="w")
+        ttk.Entry(top, textvariable=self.pack_root, width=86).grid(row=0, column=1)
+        ttk.Button(top, text="Browse", command=self._pick_pack).grid(row=0, column=2)
+        ttk.Label(top, text="(Optional) Server root (detect last IDs)").grid(row=1, column=0, sticky="w")
+        ttk.Entry(top, textvariable=self.server_root, width=86).grid(row=1, column=1)
+        ttk.Button(top, text="Browse", command=self._pick_server).grid(row=1, column=2)
+        idrow = ttk.Frame(self)
+        idrow.pack(fill="x", padx=8, pady=4)
+        ttk.Label(idrow, text="Start Item ID").grid(row=0, column=0, sticky="w")
+        ttk.Entry(idrow, textvariable=self.start_item_id, width=12).grid(row=0, column=1)
+        ttk.Label(idrow, text="Start View/Accessory ID").grid(row=0, column=2, sticky="w", padx=(8,0))
+        ttk.Entry(idrow, textvariable=self.start_view_id, width=12).grid(row=0, column=3)
+        optrow = ttk.Frame(self)
+        optrow.pack(fill="x", padx=8, pady=4)
+        ttk.Checkbutton(optrow, text="Write item_db directly to server (with backup)", variable=self.write_to_server).pack(anchor="w")
+        ctrl = ttk.Frame(self)
+        ctrl.pack(fill="x", padx=8, pady=6)
+        ttk.Button(ctrl, text="Scan pack", command=self.scan_pack).grid(row=0, column=0, padx=6)
+        ttk.Button(ctrl, text="Add selected →", command=self.add_checked_to_selected).grid(row=0, column=1, padx=6)
+        ttk.Button(ctrl, text="← Remove selected", command=self.remove_selected_from_selectedlist).grid(row=0, column=2, padx=6)
+        ttk.Button(ctrl, text="Preview (no save)", command=self.preview_selected).grid(row=0, column=3, padx=6)
+        ttk.Button(ctrl, text="Export to output folder", command=self.export_selected).grid(row=0, column=4, padx=6)
+
+        # main panels
+        main = ttk.Frame(self)
+        main.pack(fill="both", expand=True, padx=8, pady=6)
+
+        # left: scrollable list of items with checkboxes (all in same scroll frame)
+        left = ttk.Frame(main)
+        left.pack(side="left", fill="both", expand=False)
+        ttk.Label(left, text="Visuals (click name to preview collection)").pack(anchor="w")
+        # Canvas + internal frame for rows
+        self.item_canvas = tk.Canvas(left, width=420, height=520)
+        self.item_canvas.pack(side="left", fill="both", expand=False)
+        self.items_vsb = ttk.Scrollbar(left, orient="vertical", command=self.item_canvas.yview)
+        self.items_vsb.pack(side="left", fill="y")
+        self.item_canvas.configure(yscrollcommand=self.items_vsb.set)
+        self.items_frame = ttk.Frame(self.item_canvas)
+        self.items_frame.bind("<Configure>", lambda e: self.item_canvas.configure(scrollregion=self.item_canvas.bbox("all")))
+        self.item_canvas.create_window((0,0), window=self.items_frame, anchor="nw")
+        # support mousewheel scrolling over canvas
+        self.item_canvas.bind_all("<MouseWheel>", self._on_mousewheel_canvas)
+
+        # center preview and info
+        center = ttk.Frame(main)
+        center.pack(side="left", fill="both", expand=True, padx=8)
+        ttk.Label(center, text="Collection preview").pack(anchor="w")
+        self.preview_label = ttk.Label(center)
+        self.preview_label.pack(pady=6)
+        nav_frame = ttk.Frame(center)
+        nav_frame.pack()
+        ttk.Button(nav_frame, text="← Prev", command=self.prev_preview).pack(side="left", padx=6)
+        ttk.Button(nav_frame, text="Next →", command=self.next_preview).pack(side="left", padx=6)
+        ttk.Label(center, text="identifiedDisplayName (optional)").pack(anchor="w")
+        self.name_entry = ttk.Entry(center, width=50)
+        self.name_entry.pack(anchor="w", pady=(0,6))
+        # Apply name button
+        ttk.Button(center, text="Apply name to selected", command=self.apply_name_to_selected).pack(anchor="w", pady=(0,6))
+
+        ttk.Label(center, text="Choose position (Top / Mid / Low)").pack(anchor="w")
+        pos_frame = ttk.Frame(center)
+        pos_frame.pack(anchor="w", pady=(4,6))
+        self.pos_choice = tk.StringVar(value="Top")
+        for p in ("Top", "Mid", "Low"):
+            ttk.Radiobutton(pos_frame, text=p, variable=self.pos_choice, value=p).pack(side="left", padx=6)
+        ttk.Button(center, text="Apply position to selected", command=self.apply_position_to_selected).pack(pady=(6,4))
+        ttk.Label(center, text="Info / Flags").pack(anchor="w")
+        self.info_text = tk.Text(center, width=48, height=9)
+        self.info_text.pack(fill="both", expand=False)
+
+        # right: Selected list + status + next IDs + output folder
+        right = ttk.Frame(main, width=320)
+        right.pack(side="right", fill="y")
+        ttk.Label(right, text="Selected items (to process)").pack(anchor="w")
+        self.selected_listbox = tk.Listbox(right, selectmode="extended", width=40, height=14)
+        self.selected_listbox.pack(anchor="w", pady=(4,6))
+        self.selected_listbox.bind("<<ListboxSelect>>", self.on_selected_list_select)
+        ttk.Label(right, text="Next IDs (preview)").pack(anchor="w", pady=(8,0))
+        ttk.Label(right, text="Next Item ID:").pack(anchor="w")
+        self.next_item_label = ttk.Label(right, textvariable=self.start_item_id)
+        self.next_item_label.pack(anchor="w")
+        ttk.Label(right, text="Next View/Accessory ID:").pack(anchor="w", pady=(6,0))
+        self.next_view_label = ttk.Label(right, textvariable=self.start_view_id)
+        self.next_view_label.pack(anchor="w")
+        ttk.Label(right, text="Status:").pack(anchor="w", pady=(10,0))
+        self.status = tk.StringVar(value="Ready")
+        ttk.Label(right, textvariable=self.status, wraplength=300).pack(anchor="w")
+        ttk.Label(right, text="Output folder:").pack(anchor="w", pady=(10,0))
+        self.output_path_label = ttk.Label(right, text=os.path.join(os.path.dirname(os.path.abspath(__file__)), OUTPUT_FOLDER_NAME), wraplength=300)
+        self.output_path_label.pack(anchor="w")
+
+        # keyboard bindings for prev/next and up/down to move selection in scanned list
+        self.bind('<Left>', lambda e: self.prev_preview())
+        self.bind('<Right>', lambda e: self.next_preview())
+        self.bind('<Up>', lambda e: self.move_scan_selection(-1))
+        self.bind('<Down>', lambda e: self.move_scan_selection(1))
+
+    def _on_mousewheel_canvas(self, event):
+        try:
+            self.item_canvas.yview_scroll(int(-1*(event.delta/120)), "units")
+        except Exception:
+            pass
+
+    def _pick_pack(self):
+        p = filedialog.askdirectory()
+        if p:
+            self.pack_root.set(p)
+
+    def _pick_server(self):
+        p = filedialog.askdirectory()
+        if p:
+            self.server_root.set(p)
+            sp = server_paths(p)
+            last_view = read_last_view_id(sp['itemdb'])
+            last_acc = read_last_accessory_id(sp['infoaccess'])
+            if last_view >= DEFAULT_START_VIEW_ID:
+                self.start_view_id.set(last_view + 1)
+            if last_acc >= DEFAULT_START_VIEW_ID:
+                self.start_view_id.set(max(self.start_view_id.get(), last_acc + 1))
+            if os.path.isfile(sp['itemdb']):
+                lv = read_last_view_id(sp['itemdb'])
+                if lv >= DEFAULT_START_VIEW_ID:
+                    self.start_item_id.set(lv + 1)
+
+    def scan_pack(self):
+        root = self.pack_root.get()
+        if not root or not os.path.isdir(root):
+            messagebox.showerror("Error", "Select pack root folder first.")
+            return
+        coll_dir = os.path.join(root, SUBS["collection"])
+        names = list_collection_basenames(coll_dir)
+        # clear UI rows
+        for c in self.items_frame.winfo_children():
+            c.destroy()
+        self.entries.clear()
+        self.info_text.delete("1.0", tk.END)
+        self.preview_label.config(image="", text="")
+        self.image_cache = None
+        self.selected_listbox.delete(0, tk.END)
+        self.selected_order.clear()
+        self.names = names
+        self.current_preview_index = None
+        # populate rows
+        for i, base in enumerate(names):
+            flags = check_visual_complete(base, root)
+            ok = all(flags.values())
+            display_name = base.replace("_", " ")
+            var = tk.BooleanVar(value=False)
+            cb = ttk.Checkbutton(self.items_frame, variable=var)
+            cb.grid(row=i, column=0, sticky="w", padx=(4,6), pady=2)
+            lbl = ttk.Label(self.items_frame, text=base, cursor="hand2")
+            lbl.grid(row=i, column=1, sticky="w", padx=(0,8))
+            lbl.bind("<Button-1>", lambda e, b=base, idx=i: self._on_item_label_click(b, idx))
+            status_lbl = ttk.Label(self.items_frame, text=("✔" if ok else "❌"))
+            status_lbl.grid(row=i, column=2, sticky="w", padx=(4,8))
+            # store entry
+            self.entries[base] = {
+                "var": var,
+                "flags": flags,
+                "position": "Top",
+                "display": display_name,
+                "custom_name": None,
+                "row_widgets": {"cb": cb, "lbl": lbl, "status": status_lbl}
+            }
+        self.status.set(f"Scanned {len(names)} visuals. None auto-selected (fixed).")
+
+    def move_scan_selection(self, delta):
+        """Move selection in scanned list up/down and preview the item"""
+        if not self.names:
+            return
+        if self.current_preview_index is None:
+            # start at 0 or end depending on delta
+            idx = 0 if delta >= 0 else len(self.names) - 1
+        else:
+            idx = (self.current_preview_index + delta) % len(self.names)
+        base = self.names[idx]
+        # scroll canvas to make row visible
+        widget = self.entries[base]['row_widgets']['lbl']
+        try:
+            self.item_canvas.yview_moveto(max(0, widget.winfo_y() / max(1, self.items_frame.winfo_height())))
+        except Exception:
+            pass
+        self._on_item_label_click(base, idx)
+
+    def _on_item_label_click(self, base, index=None):
+        # set current index
+        if index is None and base in self.names:
+            index = self.names.index(base)
+        self.current_preview_index = index
+        # preview image
+        root = self.pack_root.get()
+        coll_path = None
+        for ext in (".bmp", ".png", ".jpg", ".jpeg"):
+            p = os.path.join(root, SUBS["collection"], base + ext)
+            if os.path.isfile(p):
+                coll_path = p
+                break
+        self.preview_label.config(image="", text="")
+        self.image_cache = None
+        if coll_path:
+            try:
+                if PIL_AVAILABLE:
+                    img = Image.open(coll_path)
+                    img.thumbnail((320,320))
+                    tkimg = ImageTk.PhotoImage(img)
+                else:
+                    tkimg = tk.PhotoImage(file=coll_path)
+                self.image_cache = tkimg
+                self.preview_label.config(image=tkimg)
+            except Exception as e:
+                self.preview_label.config(text=f"Preview error: {e}")
+        else:
+            self.preview_label.config(text="No collection image found.")
+        # show flags and position and populate name_entry with per-entry custom_name
+        ent = self.entries.get(base)
+        text_lines = []
+        if ent:
+            for k,v in ent['flags'].items():
+                text_lines.append(f"{k}: {'OK' if v else 'MISSING'}")
+            text_lines.append(f"position: {ent['position']}")
+            text_lines.append(f"display name: {ent['custom_name'] or ent['display']}")
+            # populate name_entry
+            if ent.get('custom_name'):
+                self.name_entry.delete(0, 'end')
+                self.name_entry.insert(0, ent['custom_name'])
+            else:
+                self.name_entry.delete(0, 'end')
+                self.name_entry.insert(0, ent['display'])
+        self.info_text.delete("1.0", tk.END)
+        self.info_text.insert("end", "\n".join(text_lines))
+
+    def prev_preview(self):
+        if self.current_preview_index is None:
+            return
+        idx = self.current_preview_index - 1
+        if idx < 0:
+            idx = len(self.names) - 1
+        base = self.names[idx]
+        self._on_item_label_click(base, idx)
+
+    def next_preview(self):
+        if self.current_preview_index is None:
+            # if none, start at 0
+            if self.names:
+                self._on_item_label_click(self.names[0], 0)
+            return
+        idx = (self.current_preview_index + 1) % len(self.names)
+        base = self.names[idx]
+        self._on_item_label_click(base, idx)
+
+    def apply_name_to_selected(self):
+        # apply name_entry value to targets (Selected or checked)
+        val = self.name_entry.get().strip()
+        if not val:
+            messagebox.showinfo("Apply name", "Enter a name first.")
+            return
+        targets = self._gather_targets_for_processing()
+        if not targets:
+            messagebox.showinfo("Apply name", "No items selected (either add to Selected or check items).")
+            return
+        for base in targets:
+            if base in self.entries:
+                self.entries[base]['custom_name'] = val
+        # refresh selected listbox labels
+        self._refresh_selected_listbox_labels()
+        self.status.set(f"Applied name to {len(targets)} items.")
+
+    def add_checked_to_selected(self):
+        added = 0
+        for base, ent in list(self.entries.items()):
+            if ent['var'].get():
+                if base not in self.selected_order:
+                    self.selected_order.append(base)
+                    added += 1
+                ent['var'].set(False)
+        self._refresh_selected_listbox_labels()
+        self.status.set(f"Added {added} items to Selected.")
+
+    def remove_selected_from_selectedlist(self):
+        sel = list(self.selected_listbox.curselection())
+        if not sel:
+            messagebox.showinfo("Remove selected", "Select item(s) in the Selected list to remove.")
+            return
+        removed = []
+        for idx in reversed(sel):
+            val = self.selected_listbox.get(idx)
+            # value format: "base | name | position" -> base is first token before ' | '
+            base = val.split(" | ")[0]
+            if base in self.selected_order:
+                self.selected_order.remove(base)
+                removed.append(base)
+            self.selected_listbox.delete(idx)
+        self._refresh_selected_listbox_labels()
+        self.status.set(f"Removed {len(removed)} items from Selected.")
+
+    def on_selected_list_select(self, evt):
+        sel = self.selected_listbox.curselection()
+        if not sel:
+            return
+        idx = sel[0]
+        val = self.selected_listbox.get(idx)
+        base = val.split(" | ")[0]
+        self._on_item_label_click(base)
+
+    def apply_position_to_selected(self):
+        pos = self.pos_choice.get()
+        targets = []
+        sel = self.selected_listbox.get(0, tk.END)
+        if sel:
+            targets = list(sel)
+            # extract bases
+            targets = [s.split(" | ")[0] for s in targets]
+        else:
+            targets = [b for b, e in self.entries.items() if e['var'].get()]
+        if not targets:
+            messagebox.showinfo("Apply position", "No items selected (either add to Selected or check items).")
+            return
+        for base in targets:
+            if base in self.entries:
+                self.entries[base]['position'] = pos
+        self._refresh_selected_listbox_labels()
+        self.status.set(f"Applied position {pos} to {len(targets)} items.")
+
+    def _gather_targets_for_processing(self):
+        sel = list(self.selected_listbox.get(0, tk.END))
+        if sel:
+            targets = [s.split(" | ")[0] for s in sel]
+        else:
+            targets = [b for b, e in self.entries.items() if e['var'].get()]
+        return targets
+
+    def _refresh_selected_listbox_labels(self):
+        """Rebuild the Selected listbox labels from self.selected_order and self.entries."""
+        self.selected_listbox.delete(0, tk.END)
+        for base in self.selected_order:
+            ent = self.entries.get(base, {})
+            name = ent.get('custom_name') or ent.get('display') or base
+            pos = ent.get('position', 'Top')
+            pos_label = {"Top": "Topo", "Mid": "Meio", "Low": "Baixo"}.get(pos, pos)
+            label = f"{base} | {name} | {pos_label}"
+            self.selected_listbox.insert(tk.END, label)
+
+    def preview_selected(self):
+        targets = self._gather_targets_for_processing()
+        if not targets:
+            messagebox.showinfo("Preview", "No items selected. Check boxes or add to Selected.")
+            return
+        pack_root = self.pack_root.get()
+        item_id = int(self.start_item_id.get())
+        view_id = int(self.start_view_id.get())
+        generated = []
+        for base in targets:
+            ent = self.entries.get(base)
+            if not ent:
+                continue
+            if not all(ent['flags'].values()):
+                continue
+            # use per-entry custom_name if present, otherwise the entry display
+            name = ent.get('custom_name') or ent.get('display')
+            loc_key = POSITIONS.get(ent.get('position', 'Top'), "Costume_Head_Top")
+            gen = {
+                "Id": item_id,
+                "AegisName": base,
+                "Name": name,
+                "Type": "Armor",
+                "Locations": {loc_key: True},
+                "ArmorLevel": 1,
+                "EquipLevelMin": 1,
+                "View": view_id,
+                "position": ent.get('position', 'Top')
+            }
+            generated.append(gen)
+            item_id += 1
+            view_id += 1
+        if not generated:
+            messagebox.showinfo("Preview", "No complete items selected (incomplete were skipped).")
+            return
+        yml = build_item_db_yaml(generated)
+        lub = build_iteminfo_lub(generated)
+        infoacc = "\n".join(build_infoaccessory_lines(generated, int(self.start_view_id.get())))
+        accname = "\n".join(build_accname_lines(generated))
+        win = tk.Toplevel(self)
+        win.title("Preview (no save)")
+        txt = tk.Text(win, wrap="none", width=120, height=40)
+        txt.pack(fill="both", expand=True)
+        txt.insert("end", "# --- item_db (YAML list) ---\n")
+        txt.insert("end", yml)
+        txt.insert("end", "\n\n# --- iteminfo fragments ---\n")
+        txt.insert("end", lub)
+        txt.insert("end", "\n\n# --- infoaccessoryid ---\n")
+        txt.insert("end", infoacc)
+        txt.insert("end", "\n\n# --- accname ---\n")
+        txt.insert("end", accname)
+        txt.configure(state="disabled")
+        messagebox.showinfo("Preview", "Preview generated. Nothing saved yet.")
+
+    def export_selected(self):
+        targets = self._gather_targets_for_processing()
+        if not targets:
+            messagebox.showinfo("Export", "No items selected. Check boxes or add to Selected.")
+            return
+        pack_root = self.pack_root.get()
+        if not pack_root or not os.path.isdir(pack_root):
+            messagebox.showerror("Export", "Select a valid pack root.")
+            return
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        out_base = os.path.join(script_dir, OUTPUT_FOLDER_NAME)
+        coll_out = os.path.join(out_base, "collection")
+        item_out = os.path.join(out_base, "item")
+        sprite_base_out = os.path.join(out_base, "sprite", "¾ÆÀÌÅÛ")
+        sprite_female_out = os.path.join(out_base, "sprite", "¾Ç¼¼»ç¸®", "¿©")
+        sprite_male_out = os.path.join(out_base, "sprite", "¾Ç¼¼»ç¸®", "³²")
+        yaml_dir = os.path.join(out_base, "yaml")
+        lua_dir = os.path.join(out_base, "lua")
+        for p in (coll_out, item_out, sprite_base_out, sprite_female_out, sprite_male_out, yaml_dir, lua_dir):
+            ensure_dir(p)
+        item_id = int(self.start_item_id.get())
+        view_id = int(self.start_view_id.get())
+        entries = []
+        skipped = []
+        for base in targets:
+            ent = self.entries.get(base)
+            if not ent:
+                continue
+            if not all(ent['flags'].values()):
+                skipped.append(base)
+                continue
+            # use per-entry custom_name if present
+            name = ent.get('custom_name') or ent.get('display')
+            loc_key = POSITIONS.get(ent.get('position', 'Top'), "Costume_Head_Top")
+            new_entry = {
+                "Id": item_id,
+                "AegisName": base,
+                "Name": name,
+                "Type": "Armor",
+                "Locations": {loc_key: True},
+                "ArmorLevel": 1,
+                "EquipLevelMin": 1,
+                "View": view_id,
+                "position": ent.get('position', 'Top')
+            }
+            entries.append(new_entry)
+            try:
+                # copy collection image
+                for ext in (".bmp", ".png", ".jpg", ".jpeg"):
+                    s = os.path.join(pack_root, SUBS["collection"], base + ext)
+                    if os.path.isfile(s):
+                        shutil.copy2(s, os.path.join(coll_out, base + ext))
+                        break
+                # copy item icon
+                for ext in (".bmp", ".png", ".jpg", ".jpeg"):
+                    s = os.path.join(pack_root, SUBS["item"], base + ext)
+                    if os.path.isfile(s):
+                        shutil.copy2(s, os.path.join(item_out, base + ext))
+                        break
+                # copy sprites: base, female, male (or fallback)
+                for ext in (".spr", ".act"):
+                    s = os.path.join(pack_root, SUBS["sprite_base"], base + ext)
+                    if os.path.isfile(s):
+                        shutil.copy2(s, os.path.join(sprite_base_out, base + ext))
+                        # female
+                        sf = os.path.join(pack_root, SUBS["sprite_female"], f"¿©_{base}{ext}")
+                        fdst = os.path.join(sprite_female_out, f"¿©_{base}{ext}")
+                        if os.path.isfile(sf):
+                            shutil.copy2(sf, fdst)
+                        else:
+                            # copy base as female fallback if not already present at dest
+                            if not os.path.isfile(fdst):
+                                shutil.copy2(s, fdst)
+                        # male
+                        sm = os.path.join(pack_root, SUBS["sprite_male"], f"³²_{base}{ext}")
+                        mdst = os.path.join(sprite_male_out, f"³²_{base}{ext}")
+                        if os.path.isfile(sm):
+                            shutil.copy2(sm, mdst)
+                        else:
+                            if not os.path.isfile(mdst):
+                                shutil.copy2(s, mdst)
+            except Exception as e:
+                messagebox.showwarning("Copy warning", f"Failed copying files for {base}: {e}")
+            item_id += 1
+            view_id += 1
+        if entries:
+            try:
+                yml_text = build_item_db_yaml(entries)
+                yml_path = os.path.join(yaml_dir, "item_db_generated.yml")
+                backup_if_exists(yml_path)
+                with open(yml_path, "w", encoding="utf-8") as f:
+                    f.write(yml_text)
+                lub_text = build_iteminfo_lub(entries)
+                lub_path = os.path.join(lua_dir, "iteminfo_generated.lub")
+                backup_if_exists(lub_path)
+                with open(lub_path, "w", encoding="utf-8") as f:
+                    f.write(lub_text)
+                infoacc = build_infoaccessory_lines(entries, int(self.start_view_id.get()))
+                infoacc_path = os.path.join(lua_dir, "infoaccessoryid_generated.lub")
+                backup_if_exists(infoacc_path)
+                with open(infoacc_path, "w", encoding="utf-8") as f:
+                    f.write("\n".join(infoacc) + "\n")
+                accname_lines = build_accname_lines(entries)
+                accname_path = os.path.join(lua_dir, "accname_generated.lub")
+                backup_if_exists(accname_path)
+                with open(accname_path, "w", encoding="utf-8") as f:
+                    f.write("\n".join(accname_lines) + "\n")
+            except Exception as e:
+                messagebox.showerror("Write error", f"Failed to write outputs: {e}")
+                return
+        msg = f"Export complete. Output folder:\n{out_base}"
+        if skipped:
+            msg += f"\n\nSkipped (incomplete): {', '.join(skipped)}"
+        messagebox.showinfo("Done", msg)
+        self.status.set("Export finished.")
+        self.start_item_id.set(item_id)
+        self.start_view_id.set(view_id)
+        # after successful export, optionally write to server if chosen
+        if self.write_to_server.get():
+            srv = self.server_root.get()
+            if not srv or not os.path.isdir(srv):
+                messagebox.showerror("Server write", "Server root not set or invalid. Cannot write to server.")
+                return
+            if not messagebox.askyesno("Confirm write to server", "This will BACKUP and OVERWRITE your server's item_db_equip.yml. Proceed?"):
+                return
+            sp = server_paths(srv)
+            try:
+                existing = []
+                if os.path.isfile(sp['itemdb']):
+                    with open(sp['itemdb'], "r", encoding="utf-8", errors="ignore") as f:
+                        loaded = yaml.safe_load(f)
+                        if isinstance(loaded, list):
+                            existing = loaded
+                        elif isinstance(loaded, dict):
+                            conv = []
+                            for k, v in loaded.items():
+                                if isinstance(v, dict) and 'Id' in v:
+                                    conv.append(v)
+                                else:
+                                    try:
+                                        v['Id'] = int(k)
+                                    except:
+                                        pass
+                                    conv.append(v)
+                            existing = conv
+                for ent in entries:
+                    if any((isinstance(e, dict) and e.get('Id') == ent['Id']) for e in existing):
+                        if messagebox.askyesno("ID collision", f"ID {ent['Id']} exists on server. Overwrite?"):
+                            existing = [e for e in existing if not (isinstance(e, dict) and e.get('Id') == ent['Id'])]
+                            existing.append(ent)
+                        else:
+                            maxid = max((e.get('Id') for e in existing if isinstance(e, dict) and e.get('Id')), default=ent['Id'])
+                            ent['Id'] = maxid + 1
+                            ent['View'] = maxid + 1
+                            existing.append(ent)
+                    else:
+                        existing.append(ent)
+                backup_if_exists(sp['itemdb'])
+                with open(sp['itemdb'], "w", encoding="utf-8") as f:
+                    yaml.safe_dump(existing, f, allow_unicode=True, sort_keys=False)
+                messagebox.showinfo("Server write", f"item_db_equip.yml written to server with backup. Path: {sp['itemdb']}")
+            except Exception as e:
+                messagebox.showerror("Server write error", f"Failed to write item_db to server: {e}")
+
+# ---------------- Run ----------------
+if __name__ == "__main__":
+    try:
+        import yaml as _yaml  # check dependency
+    except Exception:
+        tk.messagebox.showerror("Dependency missing", "PyYAML not installed. Run: pip install pyyaml")
+        raise
+    app = App()
+    app.mainloop()
